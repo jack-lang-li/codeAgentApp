@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick } from 'vue'
-import { useChat } from '../src/composables/useChat'
+import { parseServerTime, useChat } from '../src/composables/useChat'
+import type { ConversationApi } from '../src/composables/useChat'
 import { ChatApiError, requestChat } from '../src/api/chat'
+import type { ConversationDetail, ConversationSummary } from '../src/types/chat'
 import { deferred } from './helpers'
 
 afterEach(() => vi.restoreAllMocks())
@@ -138,5 +140,221 @@ describe('chat state and cancellation', () => {
     await nextTick()
     expect(chat.latestRecord.value?.debug.events).toHaveLength(50)
     scope.stop()
+  })
+})
+
+function mockConversationApi(overrides: Partial<ConversationApi> = {}): ConversationApi {
+  return {
+    listConversations: vi.fn<ConversationApi['listConversations']>().mockResolvedValue([]),
+    createConversation: vi.fn<ConversationApi['createConversation']>(),
+    getConversationMessages: vi.fn<ConversationApi['getConversationMessages']>(),
+    ...overrides,
+  }
+}
+
+describe('multi-turn conversation history and tool traces', () => {
+  it('parses backend LocalDateTime without timezone suffix as UTC', () => {
+    expect(parseServerTime('2026-12-10T12:24:44')).toBe(Date.UTC(2026, 11, 10, 12, 24, 44))
+    expect(parseServerTime('2026-12-10 12:24:44')).toBe(Date.UTC(2026, 11, 10, 12, 24, 44))
+  })
+
+  it('restores latest conversation on load, switches mode, and maps failed turns safely', async () => {
+    const summary: ConversationSummary = {
+      conversationId: 'conv-dify-1',
+      channelCode: 'dify-workflow',
+      title: '现在北京时间几点',
+      lastMessageAt: '2026-12-10T12:25:00',
+      createdAt: '2026-12-10T12:24:00',
+    }
+    const detail: ConversationDetail = {
+      conversation: summary,
+      messages: [
+        {
+          messageId: 'm-1',
+          seqNo: 1,
+          role: 'USER',
+          content: '现在几点？',
+          status: 'COMPLETED',
+          createdAt: '2026-12-10T12:24:00',
+          toolTraces: [],
+        },
+        {
+          messageId: 'm-2',
+          seqNo: 2,
+          role: 'ASSISTANT',
+          content: '北京时间 20:24',
+          status: 'COMPLETED',
+          createdAt: '2026-12-10T12:24:05',
+          toolTraces: [],
+        },
+        {
+          messageId: 'm-3',
+          seqNo: 3,
+          role: 'USER',
+          content: '触发失败的问题',
+          status: 'COMPLETED',
+          createdAt: '2026-12-10T12:24:50',
+          toolTraces: [],
+        },
+        {
+          messageId: 'm-4',
+          seqNo: 4,
+          role: 'ASSISTANT',
+          content: '本次生成失败',
+          status: 'FAILED',
+          createdAt: '2026-12-10T12:25:00',
+          toolTraces: [],
+        },
+      ],
+    }
+    const api = mockConversationApi({
+      listConversations: vi.fn().mockResolvedValue([summary]),
+      getConversationMessages: vi.fn().mockResolvedValue(detail),
+    })
+    const chat = useChat(vi.fn(), api)
+    await chat.loadConversations({ selectLatest: true })
+    expect(chat.mode.value).toBe('dify')
+    expect(chat.activeConversationId.value).toBe('conv-dify-1')
+    expect(chat.currentRecords.value).toHaveLength(2)
+    expect(chat.currentRecords.value[0]).toMatchObject({
+      question: '现在几点？',
+      answer: '北京时间 20:24',
+      state: 'complete',
+      fromHistory: true,
+    })
+    expect(chat.currentRecords.value[1]).toMatchObject({
+      question: '触发失败的问题',
+      answer: '',
+      state: 'failed',
+      error: '本次生成失败',
+      fromHistory: true,
+    })
+  })
+
+  it('binds X-Conversation-Id on turn 1, sends conversationId on turn 2, and backfills toolTraces without losing SSE logs', async () => {
+    const summary: ConversationSummary = {
+      conversationId: 'conv-agent-1',
+      channelCode: 'local-agent',
+      title: '帮我查订单 10001',
+      lastMessageAt: '2026-12-10T12:30:00',
+      createdAt: '2026-12-10T12:29:00',
+    }
+    const turn1Detail: ConversationDetail = {
+      conversation: summary,
+      messages: [
+        { messageId: 'm-1', seqNo: 1, role: 'USER', content: '查订单 10001', status: 'COMPLETED', createdAt: '2026-12-10T12:29:00', toolTraces: [] },
+        {
+          messageId: 'm-2',
+          seqNo: 2,
+          role: 'ASSISTANT',
+          content: '订单 10001 运单号 SF10001',
+          status: 'COMPLETED',
+          createdAt: '2026-12-10T12:29:05',
+          toolTraces: [
+            {
+              traceId: 'tr-1',
+              callId: 'c-1',
+              toolName: 'query_order',
+              argumentsJson: '{"orderId":"10001"}',
+              resultJson: '{"trackingNo":"SF10001"}',
+              status: 'SUCCESS',
+              durationMs: 25,
+              createdAt: '2026-12-10T12:29:02',
+            },
+          ],
+        },
+      ],
+    }
+    const api = mockConversationApi({
+      listConversations: vi.fn().mockResolvedValue([summary]),
+      getConversationMessages: vi.fn().mockResolvedValue(turn1Detail),
+    })
+    const transport = vi.fn<typeof requestChat>()
+      .mockImplementationOnce(async (_mode, _body, _signal, hooks) => {
+        hooks.onResponse({ httpStatus: 200, contentType: 'text/event-stream', responseMode: 'SSE', conversationId: 'conv-agent-1' })
+        hooks.onEvent({ event: 'delta', data: '{"text":"订单 10001 运单号 SF10001"}' })
+        hooks.onDelta('订单 10001 运单号 SF10001')
+      })
+      .mockImplementationOnce(async (_mode, _body, _signal, hooks) => {
+        hooks.onResponse({ httpStatus: 200, contentType: 'text/event-stream', responseMode: 'SSE', conversationId: 'conv-agent-1' })
+        hooks.onDelta('物流已签收')
+      })
+
+    const chat = useChat(transport, api)
+    chat.draft.value = '查订单 10001'
+    await chat.send()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(transport.mock.calls[0]?.[1]).toEqual({ message: '查订单 10001' })
+    expect(chat.activeConversationId.value).toBe('conv-agent-1')
+    expect(chat.currentRecords.value[0]?.debug.events).toHaveLength(1)
+    expect(chat.currentRecords.value[0]?.toolTraces).toHaveLength(1)
+    expect(chat.currentRecords.value[0]?.toolTraces?.[0]?.toolName).toBe('query_order')
+
+    chat.draft.value = '它的物流呢？'
+    await chat.send()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(transport.mock.calls[1]?.[1]).toEqual({ message: '它的物流呢？', conversationId: 'conv-agent-1' })
+    // Turn 2's mock returned turn1Detail whose last assistant message m-2 was already assigned to turn 1;
+    // ensure turn 1's toolTraces are not erroneously copied onto turn 2.
+    expect(chat.currentRecords.value[1]?.toolTraces).toBeUndefined()
+
+    chat.startNewConversation()
+    expect(chat.activeConversationId.value).toBeUndefined()
+    expect(chat.currentRecords.value).toHaveLength(0)
+  })
+
+  it('cancels stale conversation selection and removes 404 conversations cleanly', async () => {
+    const slow = deferred<ConversationDetail>()
+    const fastDetail: ConversationDetail = {
+      conversation: {
+        conversationId: 'conv-2',
+        channelCode: 'local-agent',
+        title: '会话二',
+        lastMessageAt: '2026-12-10T12:40:00',
+        createdAt: '2026-12-10T12:40:00',
+      },
+      messages: [
+        { messageId: 'm-21', seqNo: 1, role: 'USER', content: '问题二', status: 'COMPLETED', createdAt: '2026-12-10T12:40:00', toolTraces: [] },
+        { messageId: 'm-22', seqNo: 2, role: 'ASSISTANT', content: '回答二', status: 'COMPLETED', createdAt: '2026-12-10T12:40:02', toolTraces: [] },
+      ],
+    }
+    const slowDetail: ConversationDetail = {
+      conversation: {
+        conversationId: 'conv-1',
+        channelCode: 'dify-workflow',
+        title: '会话一',
+        lastMessageAt: '2026-12-10T12:30:00',
+        createdAt: '2026-12-10T12:30:00',
+      },
+      messages: [],
+    }
+    const getMessages = vi.fn<ConversationApi['getConversationMessages']>()
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce(fastDetail)
+      .mockRejectedValueOnce(new ChatApiError('会话不存在或无权访问', undefined, 404, 'CONVERSATION_NOT_FOUND'))
+
+    const api = mockConversationApi({
+      listConversations: vi.fn().mockResolvedValue([fastDetail.conversation, slowDetail.conversation]),
+      getConversationMessages: getMessages,
+    })
+    const chat = useChat(vi.fn(), api)
+    await chat.loadConversations()
+
+    const first = chat.selectConversation('conv-1')
+    const second = chat.selectConversation('conv-2')
+    await expect(second).resolves.toBe(true)
+    slow.resolve(slowDetail)
+    await expect(first).resolves.toBe(false)
+    expect(chat.activeConversationId.value).toBe('conv-2')
+    expect(chat.mode.value).toBe('agent')
+    expect(chat.currentRecords.value[0]?.question).toBe('问题二')
+
+    await expect(chat.selectConversation('conv-1')).resolves.toBe(false)
+    expect(chat.conversations.value.map((item) => item.conversationId)).toEqual(['conv-2'])
+    expect(chat.historyError.value).toBe('会话不存在或无权访问')
   })
 })

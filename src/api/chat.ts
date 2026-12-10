@@ -1,4 +1,17 @@
-import type { ChatHandlers, ChatMode, ChatRequest, ResponseMode, SseEvent } from '../types/chat'
+import type {
+  ChatChannelCode,
+  ChatHandlers,
+  ChatMode,
+  ChatRequest,
+  ConversationDetail,
+  ConversationMessageItem,
+  ConversationSummary,
+  CreateConversationRequest,
+  ResponseMetadata,
+  ResponseMode,
+  SseEvent,
+  ToolTraceItem,
+} from '../types/chat'
 import { MODES } from '../types/chat'
 import { createSseParser } from '../utils/sse'
 import { ApiError as ChatApiError, errorMessage, http, isObject, nonBlank, readHttpError } from './http'
@@ -95,17 +108,28 @@ export async function requestChat(
   signal: AbortSignal,
   handlers: ChatHandlers,
 ): Promise<void> {
+  const conversationId = request.conversationId?.trim()
+  const payload: ChatRequest = conversationId
+    ? { message: request.message, conversationId }
+    : { message: request.message }
   const response = await http.request(MODES[mode].path, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream, application/json, application/problem+json',
     },
-    body: JSON.stringify(request),
+    body: JSON.stringify(payload),
     signal,
     onResponse: (received) => {
       const contentType = received.headers.get('Content-Type') || ''
-      handlers.onResponse({ httpStatus: received.status, contentType, responseMode: responseMode(contentType) })
+      const headerConversationId = received.headers.get('X-Conversation-Id')?.trim()
+      const metadata: ResponseMetadata = {
+        httpStatus: received.status,
+        contentType,
+        responseMode: responseMode(contentType),
+        ...(headerConversationId ? { conversationId: headerConversationId } : {}),
+      }
+      handlers.onResponse(metadata)
     },
   })
   signal.throwIfAborted()
@@ -134,6 +158,146 @@ export async function requestChat(
   // is a never-ending stream; waiting for its first byte could hang forever.
   if (response.body) void response.body.cancel().catch(() => undefined)
   throw new ChatApiError(`协议错误：不支持的 Content-Type「${contentType || '未提供'}」`)
+}
+
+function isChannelCode(value: unknown): value is ChatChannelCode {
+  return value === MODES.agent.channelCode || value === MODES.dify.channelCode
+}
+
+function optionalString(value: unknown, field: string, preview: string): string {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') throw new ChatApiError(`会话协议错误：字段 ${field} 必须是字符串`, preview)
+  return value
+}
+
+async function readJsonResponse(response: Response, label: string, signal?: AbortSignal): Promise<{ value: unknown; preview: string }> {
+  const raw = await response.text()
+  signal?.throwIfAborted()
+  const preview = raw.slice(0, 8000)
+  try {
+    return { value: JSON.parse(raw) as unknown, preview }
+  } catch {
+    throw new ChatApiError(`${label}协议错误：响应不是合法 JSON`, preview)
+  }
+}
+
+function parseConversationSummary(value: unknown, preview: string): ConversationSummary {
+  if (!isObject(value) || !nonBlank(value.conversationId) || !isChannelCode(value.channelCode)) {
+    throw new ChatApiError('会话协议错误：会话摘要缺少合法的 conversationId 或 channelCode', preview)
+  }
+  return {
+    conversationId: value.conversationId,
+    channelCode: value.channelCode,
+    title: optionalString(value.title, 'title', preview),
+    lastMessageAt: optionalString(value.lastMessageAt, 'lastMessageAt', preview),
+    createdAt: optionalString(value.createdAt, 'createdAt', preview),
+  }
+}
+
+function parseToolTrace(value: unknown, preview: string): ToolTraceItem {
+  if (
+    !isObject(value)
+    || !nonBlank(value.traceId)
+    || typeof value.callId !== 'string'
+    || !nonBlank(value.toolName)
+    || typeof value.argumentsJson !== 'string'
+    || typeof value.resultJson !== 'string'
+    || (value.status !== 'SUCCESS' && value.status !== 'ERROR')
+    || typeof value.durationMs !== 'number'
+    || !Number.isFinite(value.durationMs)
+  ) {
+    throw new ChatApiError('会话协议错误：工具调用轨迹字段不合法', preview)
+  }
+  return {
+    traceId: value.traceId,
+    callId: value.callId,
+    toolName: value.toolName,
+    argumentsJson: value.argumentsJson,
+    resultJson: value.resultJson,
+    status: value.status,
+    durationMs: value.durationMs,
+    createdAt: optionalString(value.createdAt, 'createdAt', preview),
+  }
+}
+
+function parseConversationMessage(value: unknown, preview: string): ConversationMessageItem {
+  if (
+    !isObject(value)
+    || !nonBlank(value.messageId)
+    || typeof value.seqNo !== 'number'
+    || !Number.isFinite(value.seqNo)
+    || (value.role !== 'USER' && value.role !== 'ASSISTANT')
+    || typeof value.content !== 'string'
+    || (value.status !== 'COMPLETED' && value.status !== 'FAILED')
+  ) {
+    throw new ChatApiError('会话协议错误：历史消息字段不合法', preview)
+  }
+  const rawTraces = value.toolTraces === undefined || value.toolTraces === null ? [] : value.toolTraces
+  if (!Array.isArray(rawTraces)) {
+    throw new ChatApiError('会话协议错误：toolTraces 必须是数组', preview)
+  }
+  const toolTraces: ToolTraceItem[] = []
+  for (const item of rawTraces) toolTraces.push(parseToolTrace(item, preview))
+  return {
+    messageId: value.messageId,
+    seqNo: value.seqNo,
+    role: value.role,
+    content: value.content,
+    status: value.status,
+    createdAt: optionalString(value.createdAt, 'createdAt', preview),
+    toolTraces,
+  }
+}
+
+/** 获取当前登录用户的历史会话列表（按最近活跃时间倒序）。 */
+export async function listConversations(signal?: AbortSignal, limit = 50): Promise<ConversationSummary[]> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit) || 20, 1), 50)
+  const response = await http.request(`/api/chat/conversations?limit=${safeLimit}`, { method: 'GET', signal })
+  const { value, preview } = await readJsonResponse(response, '会话列表', signal)
+  if (!Array.isArray(value)) throw new ChatApiError('会话列表协议错误：响应必须是数组', preview)
+  const summaries: ConversationSummary[] = []
+  for (const item of value) summaries.push(parseConversationSummary(item, preview))
+  return summaries
+}
+
+/** 显式创建一条指定通道的会话记录。 */
+export async function createConversation(
+  request: CreateConversationRequest,
+  signal?: AbortSignal,
+): Promise<ConversationSummary> {
+  const title = request.title?.trim()
+  const payload: CreateConversationRequest = title
+    ? { channelCode: request.channelCode, title }
+    : { channelCode: request.channelCode }
+  const response = await http.request('/api/chat/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  const { value, preview } = await readJsonResponse(response, '新建会话', signal)
+  return parseConversationSummary(value, preview)
+}
+
+/** 加载指定会话的完整历史消息及关联的工具调用轨迹。 */
+export async function getConversationMessages(
+  conversationId: string,
+  signal?: AbortSignal,
+): Promise<ConversationDetail> {
+  const id = conversationId.trim()
+  if (!id) throw new ChatApiError('会话 ID 不能为空')
+  const response = await http.request(`/api/chat/conversations/${encodeURIComponent(id)}/messages`, {
+    method: 'GET',
+    signal,
+  })
+  const { value, preview } = await readJsonResponse(response, '会话详情', signal)
+  if (!isObject(value) || !Array.isArray(value.messages)) {
+    throw new ChatApiError('会话详情协议错误：缺少 conversation 或 messages', preview)
+  }
+  const conversation = parseConversationSummary(value.conversation, preview)
+  const messages: ConversationMessageItem[] = []
+  for (const item of value.messages) messages.push(parseConversationMessage(item, preview))
+  return { conversation, messages }
 }
 
 export async function checkHealth(signal: AbortSignal): Promise<{ status: string; ok: boolean }> {
